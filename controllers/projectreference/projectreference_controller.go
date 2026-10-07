@@ -116,6 +116,10 @@ func (r *ProjectReferenceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	//nolint:contextcheck // SetProjectReferenceCondition→StatusUpdate uses context.TODO() internally; threading ctx would require adding ctx to many adapter methods.
 	_ = adapter.SetProjectReferenceCondition(reason, err)
 
+	if propagateErr := adapter.PropagateErrorToProjectClaim(reason, err); propagateErr != nil {
+		reqLogger.Error(propagateErr, "Failed to propagate error to ProjectClaim")
+	}
+
 	reqLogger.V(1).Info(fmt.Sprintf("Finished Reconcile. Error occurred: %t, Requeing: %t, Delay: %d", err != nil, result.RequeueAfter != 0, result.RequeueAfter))
 	return result, err
 }
