@@ -6,7 +6,8 @@
   "dockerfile": {
     "includePaths": [
       "build/Dockerfile",
-      "build/Dockerfile.hummingbird"
+      "build/Dockerfile.hummingbird",
+      "build/Dockerfile.olm-registry"
     ],
     "packageRules": [
       {
