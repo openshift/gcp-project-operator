@@ -1,9 +1,13 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": [
-    "github>openshift/boilerplate//.github/renovate.json"
-  ],
+  "extends": ["github>openshift/boilerplate//.github/renovate.json"],
+  "ignorePresets": ["docker:pinDigests"],
+  "pinDigests": false,
+  "docker": {
+    "pinDigests": false
+  },
   "dockerfile": {
+    "pinDigests": false,
     "includePaths": [
       "build/Dockerfile",
       "build/Dockerfile.hummingbird",
@@ -12,12 +16,8 @@
     "packageRules": [
       {
         "description": "Review Hummingbird runtime digest updates before merging",
-        "matchPackageNames": [
-          "registry.access.redhat.com/hi/go"
-        ],
-        "matchUpdateTypes": [
-          "digest"
-        ],
+        "matchPackageNames": ["registry.access.redhat.com/hi/go"],
+        "matchUpdateTypes": ["digest"],
         "automerge": false,
         "platformAutomerge": false
       }
