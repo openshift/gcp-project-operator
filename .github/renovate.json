@@ -3,9 +3,6 @@
   "extends": ["github>openshift/boilerplate//.github/renovate.json"],
   "ignorePresets": ["docker:pinDigests"],
   "pinDigests": false,
-  "docker": {
-    "pinDigests": false
-  },
   "dockerfile": {
     "pinDigests": false,
     "includePaths": [
@@ -22,5 +19,11 @@
         "platformAutomerge": false
       }
     ]
-  }
+  },
+  "packageRules": [
+    {
+      "matchCategories": ["docker"],
+      "pinDigests": false
+    }
+  ]
 }
