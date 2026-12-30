@@ -593,7 +593,9 @@ disabledRegions:
 				})
 				It("recovers by updating the state to Pending", func() {
 					mockClient.EXPECT().Status().Times(1).Return(stubStatus{})
-					_, _ = adapter.EnsureProjectClaimState(requestedState)
+					_, err := adapter.EnsureProjectClaimState(requestedState)
+					Expect(err).NotTo(HaveOccurred(),
+						"recovering an Error state not escalated by the ProjectReference controller should not fail")
 					Expect(projectClaim.Status.State).To(Equal(requestedState),
 						"an Error state not escalated by the ProjectReference controller must remain recoverable")
 				})
@@ -612,7 +614,9 @@ disabledRegions:
 				})
 				It("recovers by updating the state to Pending", func() {
 					mockClient.EXPECT().Status().Times(1).Return(stubStatus{})
-					_, _ = adapter.EnsureProjectClaimState(requestedState)
+					_, err := adapter.EnsureProjectClaimState(requestedState)
+					Expect(err).NotTo(HaveOccurred(),
+						"recovering an Error state must not fail even while an error episode is active")
 					Expect(projectClaim.Status.State).To(Equal(requestedState),
 						"an Error state not escalated by the ProjectReference controller must remain recoverable even while an error episode is active")
 				})
@@ -629,7 +633,9 @@ disabledRegions:
 					mockConditions.EXPECT().FindCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceEscalation).Return(&projectClaim.Status.Conditions[0], true)
 				})
 				It("does not reset the escalated Error state", func() {
-					res, _ := adapter.EnsureProjectClaimState(requestedState)
+					res, err := adapter.EnsureProjectClaimState(requestedState)
+					Expect(err).NotTo(HaveOccurred(),
+						"preserving the escalated Error state should not fail")
 					Expect(projectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
 						"an Error state escalated by the ProjectReference controller is terminal and must not be reset by ordinary claim reconciliation")
 					Expect(res).To(Equal(util.ContinueOperationResult()),
