@@ -65,6 +65,12 @@ const (
 	ConditionVerification ConditionType = "Verification"
 	// ConditionError is set when a project custom resource state changes to Error
 	ConditionError ConditionType = "Error"
+	// ConditionProjectReferenceError is set on a ProjectClaim when reconciling
+	// its ProjectReference fails. It is owned exclusively by the ProjectReference
+	// controller: the ProjectClaim controller manages ConditionError independently
+	// and must not reset this condition or its LastTransitionTime, which drives
+	// the persistent-error escalation in the ProjectReference controller.
+	ConditionProjectReferenceError ConditionType = "ProjectReferenceError"
 	// ConditionInvalid is set when a project custom resource has an invalid or unsupported configuration
 	ConditionInvalid ConditionType = "Invalid"
 	// ConditionComputeApiReady is set when the compute API is not yet ready

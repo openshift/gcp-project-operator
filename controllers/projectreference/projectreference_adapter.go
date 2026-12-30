@@ -866,41 +866,63 @@ func isTerminalError(err error) bool {
 	}
 }
 
+// gapiErrorCode returns the HTTP status code of err when err is (or wraps)
+// a GCP API error. It is used to give logs a safe, non-identifying detail:
+// GCP error messages and resource names can contain customer data
+// (e.g. emails or cluster IDs) and must not be logged verbatim.
+func gapiErrorCode(err error) (int, bool) {
+	var apiErr *googleapi.Error
+	if !errors.As(err, &apiErr) {
+		return 0, false
+	}
+	return apiErr.Code, true
+}
+
 // PropagateErrorToProjectClaim writes reconcile errors to the ProjectClaim's
 // Conditions for immediate SRE visibility. Terminal GCP errors (4xx client
 // errors that won't self-heal) set ClaimStatusError immediately. Transient
 // errors are given PersistentErrorThreshold before escalating.
 // When err is nil and a previous error condition exists, the condition is
 // marked resolved and the ProjectClaim state is left unchanged.
-func (r *ReferenceAdapter) PropagateErrorToProjectClaim(reason string, err error) error {
+//
+// The condition uses the dedicated ConditionProjectReferenceError type so the
+// ProjectClaim controller — which manages ConditionError on the same resource
+// and reconciles independently — cannot clear the condition mid-episode and
+// restart the escalation timer. Likewise, the error start time is preserved
+// across differing error messages (SetCondition would otherwise reset
+// LastTransitionTime on every new message), so the timer measures how long
+// the error has persisted, not how long the latest message has.
+func (r *ReferenceAdapter) PropagateErrorToProjectClaim(ctx context.Context, reason string, err error) error {
 	if r.ProjectClaim.Status.State == gcpv1alpha1.ClaimStatusError {
 		return nil
 	}
 
 	conditions := &r.ProjectClaim.Status.Conditions
-	conditionType := gcpv1alpha1.ConditionError
+	conditionType := gcpv1alpha1.ConditionProjectReferenceError
 
 	if err != nil {
-		shouldEscalate := false
+		condition, _ := r.conditionManager.FindCondition(conditions, conditionType)
+		errorStart := metav1.Now()
+		if condition.Status == corev1.ConditionTrue {
+			errorStart = condition.LastTransitionTime
+		}
 
+		shouldEscalate := false
 		if isTerminalError(err) {
-			r.logger.Error(err, "Terminal GCP error, setting ProjectClaim to Error state",
-				"projectClaim", r.ProjectClaim.Name,
-				"namespace", r.ProjectClaim.Namespace)
-			shouldEscalate = true
-		} else if r.conditionManager.HasCondition(conditions, conditionType) {
-			existingCondition, _ := r.conditionManager.FindCondition(conditions, conditionType)
-			if existingCondition.Status == corev1.ConditionTrue {
-				errorStart := existingCondition.LastTransitionTime.Time
-				if time.Since(errorStart) >= PersistentErrorThreshold {
-					r.logger.Error(err, "ProjectClaim error persisted beyond threshold, setting Error state",
-						"projectClaim", r.ProjectClaim.Name,
-						"namespace", r.ProjectClaim.Namespace,
-						"threshold", PersistentErrorThreshold,
-						"erroringSince", errorStart)
-					shouldEscalate = true
-				}
+			logFields := []interface{}{
+				"errorCategory", "terminal",
 			}
+			if code, ok := gapiErrorCode(err); ok {
+				logFields = append(logFields, "statusCode", code)
+			}
+			r.logger.Error(nil, "Terminal GCP error, setting ProjectClaim to Error state", logFields...)
+			shouldEscalate = true
+		} else if time.Since(errorStart.Time) >= PersistentErrorThreshold {
+			r.logger.Error(nil, "Reconcile error persisted beyond threshold, setting ProjectClaim to Error state",
+				"errorCategory", "persistent",
+				"threshold", PersistentErrorThreshold.String(),
+				"erroringSince", errorStart.UTC())
+			shouldEscalate = true
 		}
 
 		if shouldEscalate {
@@ -908,7 +930,8 @@ func (r *ReferenceAdapter) PropagateErrorToProjectClaim(reason string, err error
 		}
 
 		r.conditionManager.SetCondition(conditions, conditionType, corev1.ConditionTrue, reason, err.Error())
-		return r.kubeClient.Status().Update(context.TODO(), r.ProjectClaim)
+		condition.LastTransitionTime = errorStart
+		return r.kubeClient.Status().Update(ctx, r.ProjectClaim)
 	}
 
 	if !r.conditionManager.HasCondition(conditions, conditionType) {
@@ -922,7 +945,7 @@ func (r *ReferenceAdapter) PropagateErrorToProjectClaim(reason string, err error
 	}
 
 	r.conditionManager.SetCondition(conditions, conditionType, corev1.ConditionFalse, resolvedReason, "")
-	return r.kubeClient.Status().Update(context.TODO(), r.ProjectClaim)
+	return r.kubeClient.Status().Update(ctx, r.ProjectClaim)
 }
 
 // SetProjectReferenceCondition calls SetCondition() with project reference conditions
