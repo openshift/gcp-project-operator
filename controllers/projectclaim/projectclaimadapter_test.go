@@ -5,6 +5,7 @@ import (
 	er "errors"
 	"time"
 
+	condition "github.com/openshift/gcp-project-operator/pkg/condition"
 	"github.com/openshift/gcp-project-operator/pkg/configmap"
 	"github.com/openshift/gcp-project-operator/pkg/util"
 	"github.com/openshift/gcp-project-operator/pkg/util/mocks"
@@ -162,9 +163,16 @@ disabledRegions:
 				}}
 			})
 			It("keeps an interim region error terminal until the record is removed too", func() {
+				// Run the real ConditionManager semantics so the invalid-region
+				// condition recorded by the first call is genuinely visible to
+				// the second call, like it would be across reconciles.
+				realConditionManager := condition.ConditionManager{}
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.HasCondition).AnyTimes()
+				mockConditions.EXPECT().FindCondition(gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.FindCondition).AnyTimes()
+				mockConditions.EXPECT().SetCondition(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.SetCondition).AnyTimes()
+
 				// Region becomes unsupported: the claim goes to Error as usual.
 				projectClaim.Spec.Region = "europe-west3"
-				mockConditions.EXPECT().SetCondition(gomock.Any(), gcpv1alpha1.ConditionInvalid, corev1.ConditionTrue, RegionCheckFailed, gomock.Any())
 				mockClient.EXPECT().Status().Return(mockStatusWriter)
 				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
 				_, err := adapter.EnsureRegionSupported()
@@ -172,21 +180,29 @@ disabledRegions:
 					"an unsupported region must not fail the call itself")
 				Expect(projectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
 					"the region-validation failure must still set Error")
+				invalid, invalidFound := realConditionManager.FindCondition(&projectClaim.Status.Conditions, gcpv1alpha1.ConditionInvalid)
+				Expect(invalidFound).To(BeTrue(),
+					"the unsupported region must record the invalid-region condition")
+				Expect(invalid.Status).To(Equal(corev1.ConditionTrue),
+					"the invalid-region condition must be active while the region is unsupported")
 
-				// Region is supported again: because the escalation record is
-				// still active, recovery stays blocked — resetting only the
+				// Region is supported again: the invalid-region condition is
+				// resolved normally, but because the escalation record is still
+				// active the claim itself stays in Error — resetting only the
 				// state is not enough.
 				projectClaim.Spec.Region = "us-east1"
-				mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceEscalation).Return(true)
-				mockConditions.EXPECT().FindCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceEscalation).Return(&projectClaim.Status.Conditions[0], true)
-				mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionInvalid).Return(false)
+				mockClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
 				res, err := adapter.EnsureRegionSupported()
 				Expect(err).NotTo(HaveOccurred(),
 					"a supported region must not fail the call itself")
 				Expect(projectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
 					"while the escalation record is active, a state-only manual reset keeps region errors terminal; the record must be removed as well to restore recovery")
-				Expect(res).To(Equal(util.ContinueOperationResult()),
-					"the blocked recovery must let reconciliation continue without a status update")
+				invalid, _ = realConditionManager.FindCondition(&projectClaim.Status.Conditions, gcpv1alpha1.ConditionInvalid)
+				Expect(invalid.Status).To(Equal(corev1.ConditionFalse),
+					"the invalid-region condition must still resolve normally even while the escalated Error state is preserved")
+				Expect(res).To(Equal(util.StopOperationResult()),
+					"the resolved invalid-region condition is persisted and stops the reconcile pass")
 			})
 		})
 		Context("if the claim is in Error with an active but non-escalated ProjectReference error", func() {
