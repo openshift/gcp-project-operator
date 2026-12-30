@@ -298,9 +298,33 @@ func (c *ProjectClaimAdapter) EnsureProjectClaimStatePendingProject() (gcputil.O
 	return c.EnsureProjectClaimState(gcpv1alpha1.ClaimStatusPendingProject)
 }
 
+// hasActiveProjectReferenceError reports whether the ProjectReference
+// controller has propagated an unresolved reconcile error onto this claim
+// (ConditionProjectReferenceError == True). A ClaimStatusError caused by such
+// an error is the terminal escalation described in PropagateErrorToProjectClaim:
+// OCM stops watching the claim once it observes ClaimStatusError, so ordinary
+// claim reconciliation must not reset the state while the propagated error is
+// active. Normal state management resumes once the ProjectReference controller
+// resolves the condition after a successful reconcile.
+func (c *ProjectClaimAdapter) hasActiveProjectReferenceError() bool {
+	conditions := &c.projectClaim.Status.Conditions
+	if !c.conditionManager.HasCondition(conditions, gcpv1alpha1.ConditionProjectReferenceError) {
+		return false
+	}
+	condition, _ := c.conditionManager.FindCondition(conditions, gcpv1alpha1.ConditionProjectReferenceError)
+	return condition.Status == corev1.ConditionTrue
+}
+
 // EnsureProjectClaimState sets the Status of a ProjectClaim
 func (c *ProjectClaimAdapter) EnsureProjectClaimState(state gcpv1alpha1.ClaimStatus) (gcputil.OperationResult, error) {
 	if c.projectClaim.Status.State == state {
+		return gcputil.ContinueProcessing()
+	}
+
+	// An Error state escalated by the ProjectReference controller is terminal
+	// for the claim; see hasActiveProjectReferenceError. Do not reset it from
+	// ordinary claim reconciliation.
+	if c.projectClaim.Status.State == gcpv1alpha1.ClaimStatusError && c.hasActiveProjectReferenceError() {
 		return gcputil.ContinueProcessing()
 	}
 
@@ -368,7 +392,11 @@ func (c *ProjectClaimAdapter) EnsureRegionSupported() (gcputil.OperationResult, 
 		err = operrors.ErrRegionNotSupported
 	}
 
-	if supported && c.projectClaim.Status.State == gcpv1alpha1.ClaimStatusError {
+	// Recover from a region-validation error: the region is supported again, so
+	// the claim may leave Error and resume provisioning. An Error escalated by
+	// the ProjectReference controller must be preserved (see
+	// hasActiveProjectReferenceError).
+	if supported && c.projectClaim.Status.State == gcpv1alpha1.ClaimStatusError && !c.hasActiveProjectReferenceError() {
 		c.projectClaim.Status.State = gcpv1alpha1.ClaimStatusPending
 	}
 	return c.SetProjectClaimCondition(gcpv1alpha1.ConditionInvalid, RegionCheckFailed, err)

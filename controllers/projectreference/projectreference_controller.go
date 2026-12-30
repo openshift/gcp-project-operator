@@ -116,11 +116,17 @@ func (r *ProjectReferenceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	//nolint:contextcheck // SetProjectReferenceCondition→StatusUpdate uses context.TODO() internally; threading ctx would require adding ctx to many adapter methods.
 	_ = adapter.SetProjectReferenceCondition(reason, err)
 
-	if propagateErr := adapter.PropagateErrorToProjectClaim(ctx, reason, err); propagateErr != nil {
+	propagateErr := adapter.PropagateErrorToProjectClaim(ctx, reason, err)
+	if propagateErr != nil {
 		// Status update errors can embed resource identifiers; do not log them
-		// verbatim. The reconcile error returned below triggers a requeue, so a
-		// failed propagation is retried with the next reconcile.
+		// verbatim. When the handler itself failed, its error is returned below
+		// and already schedules a retry. When it did not, return the
+		// propagation error so controller-runtime requeues — a successful
+		// result alone would never trigger another reconcile.
 		reqLogger.Error(nil, "Failed to propagate reconcile error to ProjectClaim status")
+		if err == nil {
+			return result, propagateErr
+		}
 	}
 
 	reqLogger.V(1).Info(fmt.Sprintf("Finished Reconcile. Error occurred: %t, Requeing: %t, Delay: %d", err != nil, result.RequeueAfter != 0, result.RequeueAfter))

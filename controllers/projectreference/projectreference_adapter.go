@@ -882,8 +882,12 @@ func gapiErrorCode(err error) (int, bool) {
 // Conditions for immediate SRE visibility. Terminal GCP errors (4xx client
 // errors that won't self-heal) set ClaimStatusError immediately. Transient
 // errors are given PersistentErrorThreshold before escalating.
-// When err is nil and a previous error condition exists, the condition is
-// marked resolved and the ProjectClaim state is left unchanged.
+// A nil error does not by itself resolve the episode: the reconcile chain
+// routinely stops and requeues mid-way (e.g. EnsureProjectID regenerating a
+// cleared project ID after a failed creation attempt), and resolving on those
+// partial passes would restart the timer on every failure cycle. The episode
+// is only resolved once the ProjectReference itself reaches Ready, and only
+// if the claim has not already been escalated to Error (terminal in OCM).
 //
 // The condition uses the dedicated ConditionProjectReferenceError type so the
 // ProjectClaim controller — which manages ConditionError on the same resource
@@ -935,6 +939,16 @@ func (r *ReferenceAdapter) PropagateErrorToProjectClaim(ctx context.Context, rea
 	}
 
 	if !r.conditionManager.HasCondition(conditions, conditionType) {
+		return nil
+	}
+
+	// A nil error only means this reconcile attempt did not fail — it does not
+	// mean provisioning succeeded. Only resolve the episode once the
+	// ProjectReference itself is Ready; otherwise a partial pass (such as the
+	// EnsureProjectID stop that follows every failed project creation, because
+	// createProject clears the ID) would reset the persistence timer on every
+	// failure cycle and repeated creation failures would never escalate.
+	if r.ProjectReference.Status.State != gcpv1alpha1.ProjectReferenceStatusReady {
 		return nil
 	}
 

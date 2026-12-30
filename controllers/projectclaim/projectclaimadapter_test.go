@@ -133,6 +133,43 @@ disabledRegions:
 				Expect(err).NotTo(HaveOccurred())
 			})
 		})
+		Context("if the claim is in Error and the region is supported again", func() {
+			BeforeEach(func() {
+				projectClaim.Spec.Region = "us-east1"
+				projectClaim.Status.State = gcpv1alpha1.ClaimStatusError
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceError).Return(false)
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionInvalid).Return(false)
+			})
+			It("recovers a region-validation error by resetting the state to Pending", func() {
+				res, err := adapter.EnsureRegionSupported()
+				Expect(err).NotTo(HaveOccurred(),
+					"a supported region must not fail the region check")
+				Expect(projectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusPending),
+					"an Error state caused by a region-validation failure must be recoverable once the region is supported again")
+				Expect(res).To(Equal(util.ContinueOperationResult()))
+			})
+		})
+		Context("if the claim is in Error with an active propagated ProjectReference error", func() {
+			BeforeEach(func() {
+				projectClaim.Spec.Region = "us-east1"
+				projectClaim.Status.State = gcpv1alpha1.ClaimStatusError
+				projectClaim.Status.Conditions = []gcpv1alpha1.Condition{{
+					Type:   gcpv1alpha1.ConditionProjectReferenceError,
+					Status: corev1.ConditionTrue,
+				}}
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceError).Return(true)
+				mockConditions.EXPECT().FindCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceError).Return(&projectClaim.Status.Conditions[0], true)
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionInvalid).Return(false)
+			})
+			It("does not reset the escalated Error state", func() {
+				res, err := adapter.EnsureRegionSupported()
+				Expect(err).NotTo(HaveOccurred(),
+					"a supported region must not fail the region check")
+				Expect(projectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
+					"an Error state escalated by the ProjectReference controller is terminal and must not be reset by ordinary claim reconciliation")
+				Expect(res).To(Equal(util.ContinueOperationResult()))
+			})
+		})
 		Context("if the projectclaim has an unsupported region", func() {
 			BeforeEach(func() {
 				projectClaim.Spec.Region = "europe-west3"
@@ -524,6 +561,38 @@ disabledRegions:
 					mockClient.EXPECT().Status().Times(1).Return(stubStatus{})
 					_, _ = adapter.EnsureProjectClaimState(requestedState)
 					Expect(projectClaim.Status.State).To(Equal(requestedState))
+				})
+			})
+
+			Context("when ProjectClaim state is Error without a propagated error", func() {
+				BeforeEach(func() {
+					currentState = gcpv1alpha1.ClaimStatusError
+					mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceError).Return(false)
+				})
+				It("recovers by updating the state to Pending", func() {
+					mockClient.EXPECT().Status().Times(1).Return(stubStatus{})
+					_, _ = adapter.EnsureProjectClaimState(requestedState)
+					Expect(projectClaim.Status.State).To(Equal(requestedState),
+						"an Error state not escalated by the ProjectReference controller must remain recoverable")
+				})
+			})
+
+			Context("when ProjectClaim state is Error with an active propagated ProjectReference error", func() {
+				BeforeEach(func() {
+					currentState = gcpv1alpha1.ClaimStatusError
+					projectClaim.Status.Conditions = []gcpv1alpha1.Condition{{
+						Type:   gcpv1alpha1.ConditionProjectReferenceError,
+						Status: corev1.ConditionTrue,
+					}}
+					mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceError).Return(true)
+					mockConditions.EXPECT().FindCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceError).Return(&projectClaim.Status.Conditions[0], true)
+				})
+				It("does not reset the escalated Error state", func() {
+					res, _ := adapter.EnsureProjectClaimState(requestedState)
+					Expect(projectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
+						"an Error state escalated by the ProjectReference controller is terminal and must not be reset by ordinary claim reconciliation")
+					Expect(res).To(Equal(util.ContinueOperationResult()),
+						"preserving the Error state must let reconciliation continue without a status update")
 				})
 			})
 		})
