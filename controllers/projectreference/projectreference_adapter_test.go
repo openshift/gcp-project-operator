@@ -3,14 +3,17 @@ package projectreference_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
+	condition "github.com/openshift/gcp-project-operator/pkg/condition"
 	"github.com/openshift/gcp-project-operator/pkg/configmap"
 	"github.com/openshift/gcp-project-operator/pkg/util"
 	"github.com/openshift/gcp-project-operator/pkg/util/mocks"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/api/cloudresourcemanager/v1"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iam/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -134,6 +137,30 @@ var _ = Describe("ProjectreferenceAdapter", func() {
 					_, err := EnsureProjectClaimReady(adapter)
 					Expect(err).NotTo(HaveOccurred())
 					Expect(adapter.ProjectClaim).To(Equal(oldClaim))
+				})
+			})
+
+			Context("When ProjectClaim is in Error with an active escalation record", func() {
+				BeforeEach(func() {
+					projectClaim.Status.State = gcpv1alpha1.ClaimStatusError
+					projectClaim.Status.Conditions = []gcpv1alpha1.Condition{{
+						Type:   gcpv1alpha1.ConditionProjectReferenceEscalation,
+						Status: corev1.ConditionTrue,
+					}}
+				})
+
+				It("does not overwrite the terminal Error state with Ready", func() {
+					conditions := &adapter.ProjectClaim.Status.Conditions
+					mockConditions.EXPECT().HasCondition(conditions, gcpv1alpha1.ConditionProjectReferenceEscalation).Return(true)
+					mockConditions.EXPECT().FindCondition(conditions, gcpv1alpha1.ConditionProjectReferenceEscalation).Return(&adapter.ProjectClaim.Status.Conditions[0], true)
+
+					res, err := EnsureProjectClaimReady(adapter)
+					Expect(err).NotTo(HaveOccurred(),
+						"leaving an escalated claim untouched should not fail")
+					Expect(adapter.ProjectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
+						"an escalated ClaimStatusError is terminal and must not silently flip back to Ready once the ProjectReference is healthy")
+					Expect(res).To(Equal(util.ContinueOperationResult()),
+						"the reconcile must continue to the pending-claim check instead of updating the claim")
 				})
 			})
 
@@ -833,5 +860,386 @@ var _ = Describe("ProjectreferenceAdapter", func() {
 			Expect(projectReference.Spec.GCPProjectID).NotTo(Equal(projectIDBefore))
 		})
 
+	})
+
+	Context("PropagateErrorToProjectClaim()", func() {
+		var (
+			reconcileErr   = errors.New("googleapi: Error 400: IAM policy members limit exceeded")
+			reason         = "ReconcileError"
+			conditionType  = gcpv1alpha1.ConditionProjectReferenceError
+			escalationType = gcpv1alpha1.ConditionProjectReferenceEscalation
+		)
+
+		Context("when there is an error and no previous error condition", func() {
+			It("records the error on a dedicated ProjectReference condition without changing state", func() {
+				conditions := &adapter.ProjectClaim.Status.Conditions
+				adapter.ProjectClaim.Status.State = gcpv1alpha1.ClaimStatusPendingProject
+
+				mockConditions.EXPECT().FindCondition(conditions, conditionType).Return(&gcpv1alpha1.Condition{Type: conditionType}, false)
+				mockConditions.EXPECT().SetCondition(conditions, conditionType, corev1.ConditionTrue, reason, reconcileErr.Error()).Times(1)
+				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+
+				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, reconcileErr)
+				Expect(err).NotTo(HaveOccurred(), "propagating a reconcile error should not itself fail")
+				Expect(adapter.ProjectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusPendingProject),
+					"a non-terminal error with no prior condition must not change the claim state immediately")
+			})
+		})
+
+		Context("when the error is a terminal GCP 400 error", func() {
+			It("sets ClaimStatusError immediately without waiting for threshold", func() {
+				terminalErr := &googleapi.Error{Code: 400, Message: "IAM policy members limit exceeded"}
+				conditions := &adapter.ProjectClaim.Status.Conditions
+				adapter.ProjectClaim.Status.State = gcpv1alpha1.ClaimStatusPendingProject
+
+				mockConditions.EXPECT().FindCondition(conditions, conditionType).Return(&gcpv1alpha1.Condition{Type: conditionType}, false)
+				mockConditions.EXPECT().SetCondition(conditions, conditionType, corev1.ConditionTrue, reason, terminalErr.Error()).Times(1)
+				mockConditions.EXPECT().SetCondition(conditions, escalationType, corev1.ConditionTrue, reason, terminalErr.Error()).Times(1)
+				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+
+				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, terminalErr)
+				Expect(err).NotTo(HaveOccurred(), "propagating a terminal error should not itself fail")
+				Expect(adapter.ProjectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
+					"a terminal GCP 400 error must escalate the claim to Error immediately")
+			})
+		})
+
+		Context("when the error is a terminal GCP 403 error (not API-not-ready)", func() {
+			It("sets ClaimStatusError immediately", func() {
+				terminalErr := &googleapi.Error{Code: 403, Message: "The caller does not have permission"}
+				conditions := &adapter.ProjectClaim.Status.Conditions
+				adapter.ProjectClaim.Status.State = gcpv1alpha1.ClaimStatusPendingProject
+
+				mockConditions.EXPECT().FindCondition(conditions, conditionType).Return(&gcpv1alpha1.Condition{Type: conditionType}, false)
+				mockConditions.EXPECT().SetCondition(conditions, conditionType, corev1.ConditionTrue, reason, terminalErr.Error()).Times(1)
+				mockConditions.EXPECT().SetCondition(conditions, escalationType, corev1.ConditionTrue, reason, terminalErr.Error()).Times(1)
+				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+
+				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, terminalErr)
+				Expect(err).NotTo(HaveOccurred(), "propagating a terminal error should not itself fail")
+				Expect(adapter.ProjectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
+					"a terminal GCP 403 error must escalate the claim to Error immediately")
+			})
+		})
+
+		Context("when the error is a wrapped terminal GCP error", func() {
+			It("unwraps and sets ClaimStatusError immediately", func() {
+				apiErr := &googleapi.Error{Code: 400, Message: "Quota exceeded"}
+				wrappedErr := fmt.Errorf("could not configure project: %w", apiErr)
+				conditions := &adapter.ProjectClaim.Status.Conditions
+				adapter.ProjectClaim.Status.State = gcpv1alpha1.ClaimStatusPendingProject
+
+				mockConditions.EXPECT().FindCondition(conditions, conditionType).Return(&gcpv1alpha1.Condition{Type: conditionType}, false)
+				mockConditions.EXPECT().SetCondition(conditions, conditionType, corev1.ConditionTrue, reason, wrappedErr.Error()).Times(1)
+				mockConditions.EXPECT().SetCondition(conditions, escalationType, corev1.ConditionTrue, reason, wrappedErr.Error()).Times(1)
+				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+
+				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, wrappedErr)
+				Expect(err).NotTo(HaveOccurred(), "propagating a wrapped terminal error should not itself fail")
+				Expect(adapter.ProjectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
+					"a wrapped terminal GCP error must be unwrapped and escalate the claim to Error immediately")
+			})
+		})
+
+		Context("when the error is a 403 Compute API not ready", func() {
+			It("does not treat it as terminal", func() {
+				apiNotReadyErr := &googleapi.Error{Code: 403, Message: "Access Not Configured. Compute Engine API has not been used in project 12345"}
+				conditions := &adapter.ProjectClaim.Status.Conditions
+				adapter.ProjectClaim.Status.State = gcpv1alpha1.ClaimStatusPendingProject
+
+				mockConditions.EXPECT().FindCondition(conditions, conditionType).Return(&gcpv1alpha1.Condition{Type: conditionType}, false)
+				mockConditions.EXPECT().SetCondition(conditions, conditionType, corev1.ConditionTrue, reason, apiNotReadyErr.Error()).Times(1)
+				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+
+				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, apiNotReadyErr)
+				Expect(err).NotTo(HaveOccurred(), "propagating an API-not-ready error should not fail")
+				Expect(adapter.ProjectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusPendingProject),
+					"a Compute API not-ready error is transient and must not escalate the claim immediately")
+			})
+		})
+
+		Context("when the error is a non-terminal GCP 409 conflict", func() {
+			It("does not set ClaimStatusError immediately", func() {
+				conflictErr := &googleapi.Error{Code: 409, Message: "already exists"}
+				conditions := &adapter.ProjectClaim.Status.Conditions
+				adapter.ProjectClaim.Status.State = gcpv1alpha1.ClaimStatusPendingProject
+
+				mockConditions.EXPECT().FindCondition(conditions, conditionType).Return(&gcpv1alpha1.Condition{Type: conditionType}, false)
+				mockConditions.EXPECT().SetCondition(conditions, conditionType, corev1.ConditionTrue, reason, conflictErr.Error()).Times(1)
+				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+
+				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, conflictErr)
+				Expect(err).NotTo(HaveOccurred(), "propagating a conflict error should not fail")
+				Expect(adapter.ProjectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusPendingProject),
+					"a GCP 409 conflict is transient and must not escalate the claim immediately")
+			})
+		})
+
+		Context("when the error has persisted beyond the threshold", func() {
+			It("sets ClaimStatusError on the ProjectClaim", func() {
+				conditions := &adapter.ProjectClaim.Status.Conditions
+				adapter.ProjectClaim.Status.State = gcpv1alpha1.ClaimStatusPendingProject
+
+				pastThreshold := metav1.NewTime(time.Now().Add(-(PersistentErrorThreshold + time.Minute)))
+				existingCondition := &gcpv1alpha1.Condition{
+					Type:               conditionType,
+					Status:             corev1.ConditionTrue,
+					Reason:             reason,
+					Message:            "earlier failure",
+					LastTransitionTime: pastThreshold,
+				}
+				mockConditions.EXPECT().FindCondition(conditions, conditionType).Return(existingCondition, true)
+				mockConditions.EXPECT().SetCondition(conditions, conditionType, corev1.ConditionTrue, reason, reconcileErr.Error()).Times(1)
+				mockConditions.EXPECT().SetCondition(conditions, escalationType, corev1.ConditionTrue, reason, reconcileErr.Error()).Times(1)
+				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+
+				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, reconcileErr)
+				Expect(err).NotTo(HaveOccurred(), "escalating a persisted error should not fail")
+				Expect(adapter.ProjectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
+					"an error persisting beyond PersistentErrorThreshold must escalate the claim to Error even though the message changed since the episode started")
+			})
+		})
+
+		Context("when the error has not yet persisted beyond the threshold", func() {
+			It("does not set ClaimStatusError", func() {
+				conditions := &adapter.ProjectClaim.Status.Conditions
+				adapter.ProjectClaim.Status.State = gcpv1alpha1.ClaimStatusPendingProject
+
+				recent := metav1.NewTime(time.Now().Add(-(PersistentErrorThreshold - 25*time.Minute)))
+				existingCondition := &gcpv1alpha1.Condition{
+					Type:               conditionType,
+					Status:             corev1.ConditionTrue,
+					Reason:             reason,
+					Message:            reconcileErr.Error(),
+					LastTransitionTime: recent,
+				}
+				mockConditions.EXPECT().FindCondition(conditions, conditionType).Return(existingCondition, true)
+				mockConditions.EXPECT().SetCondition(conditions, conditionType, corev1.ConditionTrue, reason, reconcileErr.Error()).Times(1)
+				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+
+				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, reconcileErr)
+				Expect(err).NotTo(HaveOccurred(), "propagating a below-threshold error should not fail")
+				Expect(adapter.ProjectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusPendingProject),
+					"an error persisting less than PersistentErrorThreshold must not escalate the claim")
+			})
+		})
+
+		Context("when a new error message arrives mid-episode", func() {
+			It("keeps the episode start time so the persistence timer is not restarted", func() {
+				adapter.ProjectClaim.Status.State = gcpv1alpha1.ClaimStatusPendingProject
+				errorStart := metav1.NewTime(time.Now().Add(-20 * time.Minute))
+				adapter.ProjectClaim.Status.Conditions = []gcpv1alpha1.Condition{{
+					Type:               conditionType,
+					Status:             corev1.ConditionTrue,
+					Reason:             reason,
+					Message:            "earlier failure",
+					LastTransitionTime: errorStart,
+				}}
+				conditions := &adapter.ProjectClaim.Status.Conditions
+
+				differentErr := errors.New("googleapi: Error 500: a different, later failure")
+				realConditionManager := condition.ConditionManager{}
+
+				mockConditions.EXPECT().FindCondition(conditions, conditionType).Return(&adapter.ProjectClaim.Status.Conditions[0], true)
+				// Run the real SetCondition semantics: it resets LastTransitionTime
+				// whenever the message changes, which is exactly the behaviour the
+				// episode-start preservation must counteract.
+				mockConditions.EXPECT().SetCondition(conditions, conditionType, corev1.ConditionTrue, reason, differentErr.Error()).DoAndReturn(
+					func(cs *[]gcpv1alpha1.Condition, t gcpv1alpha1.ConditionType, s corev1.ConditionStatus, r string, m string) {
+						realConditionManager.SetCondition(cs, t, s, r, m)
+					})
+				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+
+				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, differentErr)
+				Expect(err).NotTo(HaveOccurred(), "propagating a changed error message should not fail")
+				Expect(adapter.ProjectClaim.Status.Conditions[0].LastTransitionTime).To(Equal(errorStart),
+					"a changed error message must not restart the persistence timer: LastTransitionTime must keep marking the start of the error episode")
+				Expect(adapter.ProjectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusPendingProject),
+					"the episode is 20 minutes old, still below the 30 minute threshold, so the claim must not escalate yet")
+			})
+		})
+
+		Context("when the ProjectClaim is already in Error state", func() {
+			It("returns nil without any updates", func() {
+				adapter.ProjectClaim.Status.State = gcpv1alpha1.ClaimStatusError
+
+				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, reconcileErr)
+				Expect(err).NotTo(HaveOccurred(),
+					"a claim already in Error state is terminal and propagation must be a no-op")
+			})
+		})
+
+		Context("when the error is nil, the reference is Ready and no previous condition exists", func() {
+			It("returns nil without updating", func() {
+				adapter.ProjectReference.Status.State = gcpv1alpha1.ProjectReferenceStatusReady
+
+				mockConditions.EXPECT().HasCondition(gomock.Any(), conditionType).Return(false)
+				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, nil)
+				Expect(err).NotTo(HaveOccurred(),
+					"a successful reconcile with no prior error condition must not trigger any status update")
+			})
+		})
+
+		Context("when the error is nil and a previous error condition exists", func() {
+			It("marks the condition as resolved", func() {
+				conditions := &adapter.ProjectClaim.Status.Conditions
+				adapter.ProjectClaim.Status.State = gcpv1alpha1.ClaimStatusPendingProject
+				adapter.ProjectReference.Status.State = gcpv1alpha1.ProjectReferenceStatusReady
+
+				existingCondition := &gcpv1alpha1.Condition{
+					Type:   conditionType,
+					Status: corev1.ConditionTrue,
+					Reason: reason,
+				}
+				mockConditions.EXPECT().HasCondition(conditions, conditionType).Return(true)
+				mockConditions.EXPECT().FindCondition(conditions, conditionType).Return(existingCondition, true)
+				mockConditions.EXPECT().SetCondition(conditions, conditionType, corev1.ConditionFalse, "ReconcileErrorResolved", "").Times(1)
+				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+
+				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, nil)
+				Expect(err).NotTo(HaveOccurred(),
+					"marking a previous error condition resolved should not fail")
+			})
+		})
+
+		Context("when the error is nil and a previous escalation was recorded", func() {
+			It("resolves the episode but leaves the terminal escalation record in place", func() {
+				// Simulate a manual reset that cleared only Status.State: the
+				// claim is no longer in Error, so the episode can resolve once
+				// the reference is Ready, but the escalation record must stay
+				// active until it is removed by hand as well.
+				adapter.ProjectClaim.Status.State = gcpv1alpha1.ClaimStatusReady
+				adapter.ProjectReference.Status.State = gcpv1alpha1.ProjectReferenceStatusReady
+				adapter.ProjectClaim.Status.Conditions = []gcpv1alpha1.Condition{
+					{Type: conditionType, Status: corev1.ConditionTrue, Reason: reason},
+					{Type: escalationType, Status: corev1.ConditionTrue, Reason: reason},
+				}
+
+				// Run the real ConditionManager semantics so the conditions are
+				// actually updated and can be asserted afterwards.
+				realConditionManager := condition.ConditionManager{}
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.HasCondition).AnyTimes()
+				mockConditions.EXPECT().FindCondition(gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.FindCondition).AnyTimes()
+				mockConditions.EXPECT().SetCondition(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.SetCondition).AnyTimes()
+				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+
+				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, nil)
+				Expect(err).NotTo(HaveOccurred(),
+					"resolving the episode after a successful reconcile should not fail")
+
+				episode, episodeFound := realConditionManager.FindCondition(&adapter.ProjectClaim.Status.Conditions, conditionType)
+				Expect(episodeFound).To(BeTrue(), "the error episode condition must still exist")
+				Expect(episode.Status).To(Equal(corev1.ConditionFalse),
+					"a fully successful reconcile must resolve the error episode")
+				escalation, escalationFound := realConditionManager.FindCondition(&adapter.ProjectClaim.Status.Conditions, escalationType)
+				Expect(escalationFound).To(BeTrue(), "the escalation record must still exist")
+				Expect(escalation.Status).To(Equal(corev1.ConditionTrue),
+					"the escalation record is terminal and must stay active until it is removed manually together with the state")
+			})
+		})
+
+		Context("when the error is nil and condition is already resolved", func() {
+			It("does not update again", func() {
+				conditions := &adapter.ProjectClaim.Status.Conditions
+				adapter.ProjectReference.Status.State = gcpv1alpha1.ProjectReferenceStatusReady
+
+				existingCondition := &gcpv1alpha1.Condition{
+					Type:   conditionType,
+					Status: corev1.ConditionFalse,
+					Reason: "ReconcileErrorResolved",
+				}
+				mockConditions.EXPECT().HasCondition(conditions, conditionType).Return(true)
+				mockConditions.EXPECT().FindCondition(conditions, conditionType).Return(existingCondition, true)
+
+				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, nil)
+				Expect(err).NotTo(HaveOccurred(),
+					"an already-resolved condition must not trigger a redundant status update")
+			})
+		})
+
+		Context("when the error is nil but the reference has not reached Ready", func() {
+			It("keeps the episode open instead of resolving it", func() {
+				conditions := &adapter.ProjectClaim.Status.Conditions
+				adapter.ProjectClaim.Status.State = gcpv1alpha1.ClaimStatusPendingProject
+				adapter.ProjectReference.Status.State = gcpv1alpha1.ProjectReferenceStatusCreating
+
+				// Only HasCondition may be consulted: the early-stop reconcile
+				// (e.g. EnsureProjectID regenerating a cleared project ID) must
+				// neither resolve the condition nor update the claim.
+				mockConditions.EXPECT().HasCondition(conditions, conditionType).Return(true)
+
+				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, nil)
+				Expect(err).NotTo(HaveOccurred(),
+					"an early-stop reconcile must not fail")
+			})
+		})
+
+		Context("when project creation repeatedly fails with ID regeneration in between", func() {
+			It("keeps the episode open across the cycle and escalates after the threshold", func() {
+				adapter.ProjectClaim.Status.State = gcpv1alpha1.ClaimStatusPendingProject
+				adapter.ProjectReference.Status.State = gcpv1alpha1.ProjectReferenceStatusCreating
+
+				creationErr := &googleapi.Error{Code: 500, Message: "backend error"}
+				realConditionManager := condition.ConditionManager{}
+
+				// Run the real ConditionManager semantics so the episode state
+				// persists across the calls below, like it does across
+				// reconciles. The type argument is gomock.Any() so the stub also
+				// serves the escalation record written on escalation.
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.HasCondition).AnyTimes()
+				mockConditions.EXPECT().FindCondition(gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.FindCondition).AnyTimes()
+				mockConditions.EXPECT().SetCondition(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.SetCondition).AnyTimes()
+
+				// Cycle step 1: the creation attempt fails (non-terminal 500).
+				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+
+				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, creationErr)
+				Expect(err).NotTo(HaveOccurred(), "recording a creation failure should not fail")
+				Expect(adapter.ProjectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusPendingProject),
+					"a non-terminal creation failure must not immediately escalate the claim")
+
+				// Cycle step 2: the follow-up reconcile regenerates the cleared
+				// project ID and stops early — no error, but provisioning has
+				// not succeeded either. The episode must stay open: this call
+				// must not touch the condition (no status update expected).
+				err = adapter.PropagateErrorToProjectClaim(context.TODO(), reason, nil)
+				Expect(err).NotTo(HaveOccurred(), "an early-stop reconcile must not fail")
+
+				episode, found := realConditionManager.FindCondition(&adapter.ProjectClaim.Status.Conditions, conditionType)
+				Expect(found).To(BeTrue(), "the error episode must still exist")
+				Expect(episode.Status).To(Equal(corev1.ConditionTrue),
+					"an early-stop reconcile must keep the error episode open, otherwise every failure cycle restarts the persistence timer")
+
+				// Simulate the cycle repeating for 31 minutes.
+				episode.LastTransitionTime = metav1.NewTime(time.Now().Add(-(PersistentErrorThreshold + time.Minute)))
+
+				// Cycle step 3: the next creation attempt fails again — the
+				// 30-minute-old episode must now escalate the claim.
+				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+
+				err = adapter.PropagateErrorToProjectClaim(context.TODO(), reason, creationErr)
+				Expect(err).NotTo(HaveOccurred(), "escalating the sustained failure should not fail")
+				Expect(adapter.ProjectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
+					"a creation failure persisting beyond PersistentErrorThreshold must escalate the claim to Error even though ID-regeneration reconciles ran in between")
+				escalation, escalated := realConditionManager.FindCondition(&adapter.ProjectClaim.Status.Conditions, escalationType)
+				Expect(escalated).To(BeTrue(),
+					"the escalation must be recorded so the claim controller can tell it apart from a recoverable error")
+				Expect(escalation.Status).To(Equal(corev1.ConditionTrue),
+					"the escalation record must be active while the claim is in the terminal Error state")
+			})
+		})
 	})
 })

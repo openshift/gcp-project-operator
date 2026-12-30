@@ -5,6 +5,7 @@ import (
 	er "errors"
 	"time"
 
+	condition "github.com/openshift/gcp-project-operator/pkg/condition"
 	"github.com/openshift/gcp-project-operator/pkg/configmap"
 	"github.com/openshift/gcp-project-operator/pkg/util"
 	"github.com/openshift/gcp-project-operator/pkg/util/mocks"
@@ -131,6 +132,120 @@ disabledRegions:
 				res, err := adapter.EnsureRegionSupported()
 				Expect(res).To(Equal(util.ContinueOperationResult()))
 				Expect(err).NotTo(HaveOccurred())
+			})
+		})
+		Context("if the claim is in Error and the region is supported again", func() {
+			BeforeEach(func() {
+				projectClaim.Spec.Region = "us-east1"
+				projectClaim.Status.State = gcpv1alpha1.ClaimStatusError
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceEscalation).Return(false)
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionInvalid).Return(false)
+			})
+			It("recovers a region-validation error by resetting the state to Pending", func() {
+				res, err := adapter.EnsureRegionSupported()
+				Expect(err).NotTo(HaveOccurred(),
+					"a supported region must not fail the region check")
+				Expect(projectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusPending),
+					"an Error state caused by a region-validation failure must be recoverable once the region is supported again")
+				Expect(res).To(Equal(util.ContinueOperationResult()))
+			})
+		})
+		Context("if the claim's state was manually reset while the escalation record stays active", func() {
+			BeforeEach(func() {
+				projectClaim.Spec.Region = "us-east1"
+				// Manual reset of only Status.State: the escalation record must
+				// keep protecting the claim, including against interim
+				// region-validation failures.
+				projectClaim.Status.State = gcpv1alpha1.ClaimStatusPending
+				projectClaim.Status.Conditions = []gcpv1alpha1.Condition{{
+					Type:   gcpv1alpha1.ConditionProjectReferenceEscalation,
+					Status: corev1.ConditionTrue,
+				}}
+			})
+			It("keeps an interim region error terminal until the record is removed too", func() {
+				// Run the real ConditionManager semantics so the invalid-region
+				// condition recorded by the first call is genuinely visible to
+				// the second call, like it would be across reconciles.
+				realConditionManager := condition.ConditionManager{}
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.HasCondition).AnyTimes()
+				mockConditions.EXPECT().FindCondition(gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.FindCondition).AnyTimes()
+				mockConditions.EXPECT().SetCondition(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.SetCondition).AnyTimes()
+
+				// Region becomes unsupported: the claim goes to Error as usual.
+				projectClaim.Spec.Region = "europe-west3"
+				mockClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+				_, err := adapter.EnsureRegionSupported()
+				Expect(err).NotTo(HaveOccurred(),
+					"an unsupported region must not fail the call itself")
+				Expect(projectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
+					"the region-validation failure must still set Error")
+				invalid, invalidFound := realConditionManager.FindCondition(&projectClaim.Status.Conditions, gcpv1alpha1.ConditionInvalid)
+				Expect(invalidFound).To(BeTrue(),
+					"the unsupported region must record the invalid-region condition")
+				Expect(invalid.Status).To(Equal(corev1.ConditionTrue),
+					"the invalid-region condition must be active while the region is unsupported")
+
+				// Region is supported again: the invalid-region condition is
+				// resolved normally, but because the escalation record is still
+				// active the claim itself stays in Error — resetting only the
+				// state is not enough.
+				projectClaim.Spec.Region = "us-east1"
+				mockClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+				res, err := adapter.EnsureRegionSupported()
+				Expect(err).NotTo(HaveOccurred(),
+					"a supported region must not fail the call itself")
+				Expect(projectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
+					"while the escalation record is active, a state-only manual reset keeps region errors terminal; the record must be removed as well to restore recovery")
+				invalid, _ = realConditionManager.FindCondition(&projectClaim.Status.Conditions, gcpv1alpha1.ConditionInvalid)
+				Expect(invalid.Status).To(Equal(corev1.ConditionFalse),
+					"the invalid-region condition must still resolve normally even while the escalated Error state is preserved")
+				Expect(res).To(Equal(util.StopOperationResult()),
+					"the resolved invalid-region condition is persisted and stops the reconcile pass")
+			})
+		})
+		Context("if the claim is in Error with an active but non-escalated ProjectReference error", func() {
+			BeforeEach(func() {
+				projectClaim.Spec.Region = "us-east1"
+				projectClaim.Status.State = gcpv1alpha1.ClaimStatusError
+				// An active error episode alone must not make the Error state
+				// terminal: only an actual escalation record does.
+				projectClaim.Status.Conditions = []gcpv1alpha1.Condition{{
+					Type:   gcpv1alpha1.ConditionProjectReferenceError,
+					Status: corev1.ConditionTrue,
+				}}
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceEscalation).Return(false)
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionInvalid).Return(false)
+			})
+			It("recovers by resetting the state to Pending", func() {
+				res, err := adapter.EnsureRegionSupported()
+				Expect(err).NotTo(HaveOccurred(),
+					"a supported region must not fail the region check")
+				Expect(projectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusPending),
+					"an Error state not escalated by the ProjectReference controller must remain recoverable even while an error episode is active")
+				Expect(res).To(Equal(util.ContinueOperationResult()))
+			})
+		})
+		Context("if the claim is in Error with an escalated ProjectReference error", func() {
+			BeforeEach(func() {
+				projectClaim.Spec.Region = "us-east1"
+				projectClaim.Status.State = gcpv1alpha1.ClaimStatusError
+				projectClaim.Status.Conditions = []gcpv1alpha1.Condition{{
+					Type:   gcpv1alpha1.ConditionProjectReferenceEscalation,
+					Status: corev1.ConditionTrue,
+				}}
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceEscalation).Return(true)
+				mockConditions.EXPECT().FindCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceEscalation).Return(&projectClaim.Status.Conditions[0], true)
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionInvalid).Return(false)
+			})
+			It("does not reset the escalated Error state", func() {
+				res, err := adapter.EnsureRegionSupported()
+				Expect(err).NotTo(HaveOccurred(),
+					"a supported region must not fail the region check")
+				Expect(projectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
+					"an Error state escalated by the ProjectReference controller is terminal and must not be reset by ordinary claim reconciliation")
+				Expect(res).To(Equal(util.ContinueOperationResult()))
 			})
 		})
 		Context("if the projectclaim has an unsupported region", func() {
@@ -524,6 +639,63 @@ disabledRegions:
 					mockClient.EXPECT().Status().Times(1).Return(stubStatus{})
 					_, _ = adapter.EnsureProjectClaimState(requestedState)
 					Expect(projectClaim.Status.State).To(Equal(requestedState))
+				})
+			})
+
+			Context("when ProjectClaim state is Error without a propagated error", func() {
+				BeforeEach(func() {
+					currentState = gcpv1alpha1.ClaimStatusError
+					mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceEscalation).Return(false)
+				})
+				It("recovers by updating the state to Pending", func() {
+					mockClient.EXPECT().Status().Times(1).Return(stubStatus{})
+					_, err := adapter.EnsureProjectClaimState(requestedState)
+					Expect(err).NotTo(HaveOccurred(),
+						"recovering an Error state not escalated by the ProjectReference controller should not fail")
+					Expect(projectClaim.Status.State).To(Equal(requestedState),
+						"an Error state not escalated by the ProjectReference controller must remain recoverable")
+				})
+			})
+
+			Context("when ProjectClaim state is Error with an active but non-escalated ProjectReference error", func() {
+				BeforeEach(func() {
+					currentState = gcpv1alpha1.ClaimStatusError
+					// An active error episode alone must not make the Error
+					// state terminal: only an escalation record does.
+					projectClaim.Status.Conditions = []gcpv1alpha1.Condition{{
+						Type:   gcpv1alpha1.ConditionProjectReferenceError,
+						Status: corev1.ConditionTrue,
+					}}
+					mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceEscalation).Return(false)
+				})
+				It("recovers by updating the state to Pending", func() {
+					mockClient.EXPECT().Status().Times(1).Return(stubStatus{})
+					_, err := adapter.EnsureProjectClaimState(requestedState)
+					Expect(err).NotTo(HaveOccurred(),
+						"recovering an Error state must not fail even while an error episode is active")
+					Expect(projectClaim.Status.State).To(Equal(requestedState),
+						"an Error state not escalated by the ProjectReference controller must remain recoverable even while an error episode is active")
+				})
+			})
+
+			Context("when ProjectClaim state is Error with an escalated ProjectReference error", func() {
+				BeforeEach(func() {
+					currentState = gcpv1alpha1.ClaimStatusError
+					projectClaim.Status.Conditions = []gcpv1alpha1.Condition{{
+						Type:   gcpv1alpha1.ConditionProjectReferenceEscalation,
+						Status: corev1.ConditionTrue,
+					}}
+					mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceEscalation).Return(true)
+					mockConditions.EXPECT().FindCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceEscalation).Return(&projectClaim.Status.Conditions[0], true)
+				})
+				It("does not reset the escalated Error state", func() {
+					res, err := adapter.EnsureProjectClaimState(requestedState)
+					Expect(err).NotTo(HaveOccurred(),
+						"preserving the escalated Error state should not fail")
+					Expect(projectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
+						"an Error state escalated by the ProjectReference controller is terminal and must not be reset by ordinary claim reconciliation")
+					Expect(res).To(Equal(util.ContinueOperationResult()),
+						"preserving the Error state must let reconciliation continue without a status update")
 				})
 			})
 		})

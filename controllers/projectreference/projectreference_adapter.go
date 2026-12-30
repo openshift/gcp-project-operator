@@ -32,6 +32,9 @@ import (
 const (
 	osdServiceAccountNameDefault = "osd-managed-admin"
 	FinalizerName                = "finalizer.gcp.managed.openshift.io"
+	// PersistentErrorThreshold is how long reconcile errors must persist
+	// before the ProjectClaim is moved to the terminal Error state.
+	PersistentErrorThreshold = 30 * time.Minute
 )
 
 // OSDRequiredAPIS is list of API's, required to setup
@@ -138,6 +141,14 @@ func EnsureProjectClaimReady(r *ReferenceAdapter) (util.OperationResult, error) 
 
 	if r.ProjectReference.Status.State == gcpv1alpha1.ProjectReferenceStatusReady && r.ProjectClaim.Status.State == gcpv1alpha1.ClaimStatusReady {
 		return util.StopProcessing()
+	}
+
+	// An Error state escalated by this controller is terminal: OCM has already
+	// failed the install, so the claim must not silently flip back to Ready
+	// here. Recovery is manual — delete the claim, or reset Status.State and
+	// remove the ConditionProjectReferenceEscalation condition.
+	if r.ProjectClaim.Status.State == gcpv1alpha1.ClaimStatusError && r.hasEscalatedProjectReferenceError() {
+		return util.ContinueProcessing()
 	}
 
 	res, err := r.ensureClaimAvailabilityZonesSet()
@@ -842,6 +853,158 @@ func (r *ReferenceAdapter) DeleteIAMPolicy(serviceAccountEmail string, memberTyp
 		}
 		return nil
 	}
+}
+
+// isTerminalError returns true if the error indicates a condition that will
+// not resolve by retrying — the customer or an SRE must take action.
+// Terminal errors are escalated to ClaimStatusError immediately rather than
+// waiting for the PersistentErrorThreshold.
+func isTerminalError(err error) bool {
+	var apiErr *googleapi.Error
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.Code {
+	case http.StatusBadRequest: // 400 — invalid request given project state
+		return true
+	case http.StatusForbidden: // 403 — unless it's "API not yet ready"
+		return !matchesComputeApiNotReadyError(err)
+	default:
+		return false
+	}
+}
+
+// gapiErrorCode returns the HTTP status code of err when err is (or wraps)
+// a GCP API error. It is used to give logs a safe, non-identifying detail:
+// GCP error messages and resource names can contain customer data
+// (e.g. emails or cluster IDs) and must not be logged verbatim.
+func gapiErrorCode(err error) (int, bool) {
+	var apiErr *googleapi.Error
+	if !errors.As(err, &apiErr) {
+		return 0, false
+	}
+	return apiErr.Code, true
+}
+
+// hasEscalatedProjectReferenceError reports whether this adapter's ProjectClaim
+// carries an active ConditionProjectReferenceEscalation record, i.e. its Error
+// state was set by PropagateErrorToProjectClaim and is terminal.
+func (r *ReferenceAdapter) hasEscalatedProjectReferenceError() bool {
+	conditions := &r.ProjectClaim.Status.Conditions
+	if !r.conditionManager.HasCondition(conditions, gcpv1alpha1.ConditionProjectReferenceEscalation) {
+		return false
+	}
+	condition, _ := r.conditionManager.FindCondition(conditions, gcpv1alpha1.ConditionProjectReferenceEscalation)
+	return condition.Status == corev1.ConditionTrue
+}
+
+// PropagateErrorToProjectClaim writes reconcile errors to the ProjectClaim's
+// Conditions for immediate SRE visibility. Terminal GCP errors (4xx client
+// errors that won't self-heal) set ClaimStatusError immediately. Transient
+// errors are given PersistentErrorThreshold before escalating.
+// A nil error does not by itself resolve the episode: the reconcile chain
+// routinely stops and requeues mid-way (e.g. EnsureProjectID regenerating a
+// cleared project ID after a failed creation attempt), and resolving on those
+// partial passes would restart the timer on every failure cycle. The episode
+// is only resolved once the ProjectReference itself reaches Ready, and only
+// if the claim has not already been escalated to Error (terminal; see below).
+//
+// The condition uses the dedicated ConditionProjectReferenceError type so the
+// ProjectClaim controller — which manages ConditionError on the same resource
+// and reconciles independently — cannot clear the condition mid-episode and
+// restart the escalation timer. Likewise, the error start time is preserved
+// across differing error messages (SetCondition would otherwise reset
+// LastTransitionTime on every new message), so the timer measures how long
+// the error has persisted, not how long the latest message has.
+// An actual escalation additionally records ConditionProjectReferenceEscalation:
+// it distinguishes a terminal Error set here from a recoverable
+// region-validation Error, letting the ProjectClaim controller preserve only
+// the former (see ProjectClaimAdapter.hasEscalatedProjectReferenceError).
+// An escalated claim is terminal: this function no-ops on it,
+// EnsureProjectClaimReady leaves it untouched, and the escalation record is
+// never cleared automatically. Recovery is manual — delete the claim, or
+// reset Status.State and remove the record; resetting only the state leaves
+// the record active, so any later Error state stays protected as well.
+func (r *ReferenceAdapter) PropagateErrorToProjectClaim(ctx context.Context, reason string, err error) error {
+	if r.ProjectClaim.Status.State == gcpv1alpha1.ClaimStatusError {
+		return nil
+	}
+
+	conditions := &r.ProjectClaim.Status.Conditions
+	conditionType := gcpv1alpha1.ConditionProjectReferenceError
+
+	if err != nil {
+		condition, _ := r.conditionManager.FindCondition(conditions, conditionType)
+		errorStart := metav1.Now()
+		if condition.Status == corev1.ConditionTrue {
+			errorStart = condition.LastTransitionTime
+		}
+
+		shouldEscalate := false
+		if isTerminalError(err) {
+			logFields := []interface{}{
+				"errorCategory", "terminal",
+			}
+			if code, ok := gapiErrorCode(err); ok {
+				logFields = append(logFields, "statusCode", code)
+			}
+			r.logger.Error(nil, "Terminal GCP error, setting ProjectClaim to Error state", logFields...)
+			shouldEscalate = true
+		} else if time.Since(errorStart.Time) >= PersistentErrorThreshold {
+			r.logger.Error(nil, "Reconcile error persisted beyond threshold, setting ProjectClaim to Error state",
+				"errorCategory", "persistent",
+				"threshold", PersistentErrorThreshold.String(),
+				"erroringSince", errorStart.UTC())
+			shouldEscalate = true
+		}
+
+		if shouldEscalate {
+			r.ProjectClaim.Status.State = gcpv1alpha1.ClaimStatusError
+		}
+
+		r.conditionManager.SetCondition(conditions, conditionType, corev1.ConditionTrue, reason, err.Error())
+		condition.LastTransitionTime = errorStart
+
+		if shouldEscalate {
+			// Record that this controller escalated the claim, separately from
+			// the error episode: the ProjectClaim controller uses this record to
+			// tell a terminal propagated Error apart from a recoverable
+			// region-validation Error (see hasEscalatedProjectReferenceError).
+			// It is appended after the episode handling above so the episode
+			// condition pointer is not invalidated by the slice append.
+			r.conditionManager.SetCondition(conditions, gcpv1alpha1.ConditionProjectReferenceEscalation, corev1.ConditionTrue, reason, err.Error())
+		}
+
+		return r.kubeClient.Status().Update(ctx, r.ProjectClaim)
+	}
+
+	if !r.conditionManager.HasCondition(conditions, conditionType) {
+		return nil
+	}
+
+	// A nil error only means this reconcile attempt did not fail — it does not
+	// mean provisioning succeeded. Only resolve the episode once the
+	// ProjectReference itself is Ready; otherwise a partial pass (such as the
+	// EnsureProjectID stop that follows every failed project creation, because
+	// createProject clears the ID) would reset the persistence timer on every
+	// failure cycle and repeated creation failures would never escalate.
+	if r.ProjectReference.Status.State != gcpv1alpha1.ProjectReferenceStatusReady {
+		return nil
+	}
+
+	existingCondition, _ := r.conditionManager.FindCondition(conditions, conditionType)
+	resolvedReason := reason + "Resolved"
+	if existingCondition.Status == corev1.ConditionFalse && existingCondition.Reason == resolvedReason {
+		return nil
+	}
+
+	// The error episode is resolved, but an escalation record, if any, is left
+	// untouched: escalations are terminal and are only cleared manually (see
+	// hasEscalatedProjectReferenceError). An episode can only be resolved here
+	// while the claim is not in Error, which in practice means the state was
+	// reset by hand.
+	r.conditionManager.SetCondition(conditions, conditionType, corev1.ConditionFalse, resolvedReason, "")
+	return r.kubeClient.Status().Update(ctx, r.ProjectClaim)
 }
 
 // SetProjectReferenceCondition calls SetCondition() with project reference conditions
