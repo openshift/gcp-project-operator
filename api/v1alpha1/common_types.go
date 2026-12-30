@@ -71,6 +71,15 @@ const (
 	// and must not reset this condition or its LastTransitionTime, which drives
 	// the persistent-error escalation in the ProjectReference controller.
 	ConditionProjectReferenceError ConditionType = "ProjectReferenceError"
+	// ConditionProjectReferenceEscalation is set on a ProjectClaim when the
+	// ProjectReference controller escalated the claim to ClaimStatusError
+	// because of a terminal or persistent GCP error. It is the durable record
+	// that the terminal Error state originated here: the ProjectClaim controller
+	// preserves Error while this condition is active instead of resetting it to
+	// Pending/PendingProject during ordinary reconciliation. Region-validation
+	// errors never set it and therefore remain recoverable once the region is
+	// supported again.
+	ConditionProjectReferenceEscalation ConditionType = "ProjectReferenceEscalation"
 	// ConditionInvalid is set when a project custom resource has an invalid or unsupported configuration
 	ConditionInvalid ConditionType = "Invalid"
 	// ConditionComputeApiReady is set when the compute API is not yet ready

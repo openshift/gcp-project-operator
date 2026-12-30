@@ -840,9 +840,10 @@ var _ = Describe("ProjectreferenceAdapter", func() {
 
 	Context("PropagateErrorToProjectClaim()", func() {
 		var (
-			reconcileErr  = errors.New("googleapi: Error 400: IAM policy members limit exceeded")
-			reason        = "ReconcileError"
-			conditionType = gcpv1alpha1.ConditionProjectReferenceError
+			reconcileErr   = errors.New("googleapi: Error 400: IAM policy members limit exceeded")
+			reason         = "ReconcileError"
+			conditionType  = gcpv1alpha1.ConditionProjectReferenceError
+			escalationType = gcpv1alpha1.ConditionProjectReferenceEscalation
 		)
 
 		Context("when there is an error and no previous error condition", func() {
@@ -870,6 +871,7 @@ var _ = Describe("ProjectreferenceAdapter", func() {
 
 				mockConditions.EXPECT().FindCondition(conditions, conditionType).Return(&gcpv1alpha1.Condition{Type: conditionType}, false)
 				mockConditions.EXPECT().SetCondition(conditions, conditionType, corev1.ConditionTrue, reason, terminalErr.Error()).Times(1)
+				mockConditions.EXPECT().SetCondition(conditions, escalationType, corev1.ConditionTrue, reason, terminalErr.Error()).Times(1)
 				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
 				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
 
@@ -888,6 +890,7 @@ var _ = Describe("ProjectreferenceAdapter", func() {
 
 				mockConditions.EXPECT().FindCondition(conditions, conditionType).Return(&gcpv1alpha1.Condition{Type: conditionType}, false)
 				mockConditions.EXPECT().SetCondition(conditions, conditionType, corev1.ConditionTrue, reason, terminalErr.Error()).Times(1)
+				mockConditions.EXPECT().SetCondition(conditions, escalationType, corev1.ConditionTrue, reason, terminalErr.Error()).Times(1)
 				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
 				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
 
@@ -907,6 +910,7 @@ var _ = Describe("ProjectreferenceAdapter", func() {
 
 				mockConditions.EXPECT().FindCondition(conditions, conditionType).Return(&gcpv1alpha1.Condition{Type: conditionType}, false)
 				mockConditions.EXPECT().SetCondition(conditions, conditionType, corev1.ConditionTrue, reason, wrappedErr.Error()).Times(1)
+				mockConditions.EXPECT().SetCondition(conditions, escalationType, corev1.ConditionTrue, reason, wrappedErr.Error()).Times(1)
 				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
 				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
 
@@ -968,6 +972,7 @@ var _ = Describe("ProjectreferenceAdapter", func() {
 				}
 				mockConditions.EXPECT().FindCondition(conditions, conditionType).Return(existingCondition, true)
 				mockConditions.EXPECT().SetCondition(conditions, conditionType, corev1.ConditionTrue, reason, reconcileErr.Error()).Times(1)
+				mockConditions.EXPECT().SetCondition(conditions, escalationType, corev1.ConditionTrue, reason, reconcileErr.Error()).Times(1)
 				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
 				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
 
@@ -1073,6 +1078,7 @@ var _ = Describe("ProjectreferenceAdapter", func() {
 				}
 				mockConditions.EXPECT().HasCondition(conditions, conditionType).Return(true)
 				mockConditions.EXPECT().FindCondition(conditions, conditionType).Return(existingCondition, true)
+				mockConditions.EXPECT().HasCondition(conditions, escalationType).Return(false)
 				mockConditions.EXPECT().SetCondition(conditions, conditionType, corev1.ConditionFalse, "ReconcileErrorResolved", "").Times(1)
 				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
 				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
@@ -1080,6 +1086,39 @@ var _ = Describe("ProjectreferenceAdapter", func() {
 				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, nil)
 				Expect(err).NotTo(HaveOccurred(),
 					"marking a previous error condition resolved should not fail")
+			})
+		})
+
+		Context("when the error is nil and a previous escalation was recorded", func() {
+			It("clears the escalation record together with the episode", func() {
+				adapter.ProjectClaim.Status.State = gcpv1alpha1.ClaimStatusReady
+				adapter.ProjectReference.Status.State = gcpv1alpha1.ProjectReferenceStatusReady
+				adapter.ProjectClaim.Status.Conditions = []gcpv1alpha1.Condition{
+					{Type: conditionType, Status: corev1.ConditionTrue, Reason: reason},
+					{Type: escalationType, Status: corev1.ConditionTrue, Reason: reason},
+				}
+
+				// Run the real ConditionManager semantics so the conditions are
+				// actually updated and can be asserted afterwards.
+				realConditionManager := condition.ConditionManager{}
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.HasCondition).AnyTimes()
+				mockConditions.EXPECT().FindCondition(gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.FindCondition).AnyTimes()
+				mockConditions.EXPECT().SetCondition(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.SetCondition).AnyTimes()
+				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+
+				err := adapter.PropagateErrorToProjectClaim(context.TODO(), reason, nil)
+				Expect(err).NotTo(HaveOccurred(),
+					"resolving the episode after a successful reconcile should not fail")
+
+				episode, episodeFound := realConditionManager.FindCondition(&adapter.ProjectClaim.Status.Conditions, conditionType)
+				Expect(episodeFound).To(BeTrue(), "the error episode condition must still exist")
+				Expect(episode.Status).To(Equal(corev1.ConditionFalse),
+					"a fully successful reconcile must resolve the error episode")
+				escalation, escalationFound := realConditionManager.FindCondition(&adapter.ProjectClaim.Status.Conditions, escalationType)
+				Expect(escalationFound).To(BeTrue(), "the escalation record must still exist")
+				Expect(escalation.Status).To(Equal(corev1.ConditionFalse),
+					"the escalation record must be cleared together with the episode so the claim controller resumes normal state management")
 			})
 		})
 
@@ -1129,10 +1168,11 @@ var _ = Describe("ProjectreferenceAdapter", func() {
 
 				// Run the real ConditionManager semantics so the episode state
 				// persists across the calls below, like it does across
-				// reconciles.
-				mockConditions.EXPECT().HasCondition(gomock.Any(), conditionType).DoAndReturn(realConditionManager.HasCondition).AnyTimes()
-				mockConditions.EXPECT().FindCondition(gomock.Any(), conditionType).DoAndReturn(realConditionManager.FindCondition).AnyTimes()
-				mockConditions.EXPECT().SetCondition(gomock.Any(), conditionType, gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.SetCondition).AnyTimes()
+				// reconciles. The type argument is gomock.Any() so the stub also
+				// serves the escalation record written on escalation.
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.HasCondition).AnyTimes()
+				mockConditions.EXPECT().FindCondition(gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.FindCondition).AnyTimes()
+				mockConditions.EXPECT().SetCondition(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(realConditionManager.SetCondition).AnyTimes()
 
 				// Cycle step 1: the creation attempt fails (non-terminal 500).
 				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
@@ -1167,6 +1207,11 @@ var _ = Describe("ProjectreferenceAdapter", func() {
 				Expect(err).NotTo(HaveOccurred(), "escalating the sustained failure should not fail")
 				Expect(adapter.ProjectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
 					"a creation failure persisting beyond PersistentErrorThreshold must escalate the claim to Error even though ID-regeneration reconciles ran in between")
+				escalation, escalated := realConditionManager.FindCondition(&adapter.ProjectClaim.Status.Conditions, escalationType)
+				Expect(escalated).To(BeTrue(),
+					"the escalation must be recorded so the claim controller can tell it apart from a recoverable error")
+				Expect(escalation.Status).To(Equal(corev1.ConditionTrue),
+					"the escalation record must be active while the claim is in the terminal Error state")
 			})
 		})
 	})

@@ -896,6 +896,10 @@ func gapiErrorCode(err error) (int, bool) {
 // across differing error messages (SetCondition would otherwise reset
 // LastTransitionTime on every new message), so the timer measures how long
 // the error has persisted, not how long the latest message has.
+// An actual escalation additionally records ConditionProjectReferenceEscalation:
+// it distinguishes a terminal Error set here from a recoverable
+// region-validation Error, letting the ProjectClaim controller preserve only
+// the former (see ProjectClaimAdapter.hasEscalatedProjectReferenceError).
 func (r *ReferenceAdapter) PropagateErrorToProjectClaim(ctx context.Context, reason string, err error) error {
 	if r.ProjectClaim.Status.State == gcpv1alpha1.ClaimStatusError {
 		return nil
@@ -935,6 +939,17 @@ func (r *ReferenceAdapter) PropagateErrorToProjectClaim(ctx context.Context, rea
 
 		r.conditionManager.SetCondition(conditions, conditionType, corev1.ConditionTrue, reason, err.Error())
 		condition.LastTransitionTime = errorStart
+
+		if shouldEscalate {
+			// Record that this controller escalated the claim, separately from
+			// the error episode: the ProjectClaim controller uses this record to
+			// tell a terminal propagated Error apart from a recoverable
+			// region-validation Error (see hasEscalatedProjectReferenceError).
+			// It is appended after the episode handling above so the episode
+			// condition pointer is not invalidated by the slice append.
+			r.conditionManager.SetCondition(conditions, gcpv1alpha1.ConditionProjectReferenceEscalation, corev1.ConditionTrue, reason, err.Error())
+		}
+
 		return r.kubeClient.Status().Update(ctx, r.ProjectClaim)
 	}
 
@@ -956,6 +971,12 @@ func (r *ReferenceAdapter) PropagateErrorToProjectClaim(ctx context.Context, rea
 	resolvedReason := reason + "Resolved"
 	if existingCondition.Status == corev1.ConditionFalse && existingCondition.Reason == resolvedReason {
 		return nil
+	}
+
+	// Clear the escalation record together with the episode so the claim
+	// controller resumes normal state management.
+	if r.conditionManager.HasCondition(conditions, gcpv1alpha1.ConditionProjectReferenceEscalation) {
+		r.conditionManager.SetCondition(conditions, gcpv1alpha1.ConditionProjectReferenceEscalation, corev1.ConditionFalse, resolvedReason, "")
 	}
 
 	r.conditionManager.SetCondition(conditions, conditionType, corev1.ConditionFalse, resolvedReason, "")
