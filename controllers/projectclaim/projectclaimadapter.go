@@ -304,10 +304,14 @@ func (c *ProjectClaimAdapter) EnsureProjectClaimStatePendingProject() (gcputil.O
 // an active error episode (ConditionProjectReferenceError, set on every
 // reconcile error) or the claim being in Error for a region-validation
 // failure. OCM stops watching a claim once it observes ClaimStatusError, so
-// ordinary claim reconciliation must not reset an escalated Error; normal
-// state management resumes once the ProjectReference controller clears the
-// escalation record after a successful reconcile. Errors that did not
-// originate there — notably region-validation errors — remain recoverable.
+// the escalated state is terminal: neither claim nor reference reconciliation
+// resets it, and it is never cleared automatically. Recovery is manual —
+// delete the claim, or reset Status.State and also remove the
+// ConditionProjectReferenceEscalation condition. Resetting only the state
+// leaves the condition active, so any later Error state (e.g. from a
+// region-validation failure) stays protected as well. Errors that did not
+// originate there — notably region-validation errors, including while a
+// non-escalated error episode is active — remain recoverable.
 func (c *ProjectClaimAdapter) hasEscalatedProjectReferenceError() bool {
 	conditions := &c.projectClaim.Status.Conditions
 	if !c.conditionManager.HasCondition(conditions, gcpv1alpha1.ConditionProjectReferenceEscalation) {

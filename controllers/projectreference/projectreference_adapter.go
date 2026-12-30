@@ -143,6 +143,14 @@ func EnsureProjectClaimReady(r *ReferenceAdapter) (util.OperationResult, error) 
 		return util.StopProcessing()
 	}
 
+	// An Error state escalated by this controller is terminal: OCM has already
+	// failed the install, so the claim must not silently flip back to Ready
+	// here. Recovery is manual — delete the claim, or reset Status.State and
+	// remove the ConditionProjectReferenceEscalation condition.
+	if r.ProjectClaim.Status.State == gcpv1alpha1.ClaimStatusError && r.hasEscalatedProjectReferenceError() {
+		return util.ContinueProcessing()
+	}
+
 	res, err := r.ensureClaimAvailabilityZonesSet()
 	if err != nil || res.RequeueOrCancel() {
 		return res, err
@@ -878,6 +886,18 @@ func gapiErrorCode(err error) (int, bool) {
 	return apiErr.Code, true
 }
 
+// hasEscalatedProjectReferenceError reports whether this adapter's ProjectClaim
+// carries an active ConditionProjectReferenceEscalation record, i.e. its Error
+// state was set by PropagateErrorToProjectClaim and is terminal.
+func (r *ReferenceAdapter) hasEscalatedProjectReferenceError() bool {
+	conditions := &r.ProjectClaim.Status.Conditions
+	if !r.conditionManager.HasCondition(conditions, gcpv1alpha1.ConditionProjectReferenceEscalation) {
+		return false
+	}
+	condition, _ := r.conditionManager.FindCondition(conditions, gcpv1alpha1.ConditionProjectReferenceEscalation)
+	return condition.Status == corev1.ConditionTrue
+}
+
 // PropagateErrorToProjectClaim writes reconcile errors to the ProjectClaim's
 // Conditions for immediate SRE visibility. Terminal GCP errors (4xx client
 // errors that won't self-heal) set ClaimStatusError immediately. Transient
@@ -887,7 +907,7 @@ func gapiErrorCode(err error) (int, bool) {
 // cleared project ID after a failed creation attempt), and resolving on those
 // partial passes would restart the timer on every failure cycle. The episode
 // is only resolved once the ProjectReference itself reaches Ready, and only
-// if the claim has not already been escalated to Error (terminal in OCM).
+// if the claim has not already been escalated to Error (terminal; see below).
 //
 // The condition uses the dedicated ConditionProjectReferenceError type so the
 // ProjectClaim controller — which manages ConditionError on the same resource
@@ -900,6 +920,11 @@ func gapiErrorCode(err error) (int, bool) {
 // it distinguishes a terminal Error set here from a recoverable
 // region-validation Error, letting the ProjectClaim controller preserve only
 // the former (see ProjectClaimAdapter.hasEscalatedProjectReferenceError).
+// An escalated claim is terminal: this function no-ops on it,
+// EnsureProjectClaimReady leaves it untouched, and the escalation record is
+// never cleared automatically. Recovery is manual — delete the claim, or
+// reset Status.State and remove the record; resetting only the state leaves
+// the record active, so any later Error state stays protected as well.
 func (r *ReferenceAdapter) PropagateErrorToProjectClaim(ctx context.Context, reason string, err error) error {
 	if r.ProjectClaim.Status.State == gcpv1alpha1.ClaimStatusError {
 		return nil
@@ -973,12 +998,11 @@ func (r *ReferenceAdapter) PropagateErrorToProjectClaim(ctx context.Context, rea
 		return nil
 	}
 
-	// Clear the escalation record together with the episode so the claim
-	// controller resumes normal state management.
-	if r.conditionManager.HasCondition(conditions, gcpv1alpha1.ConditionProjectReferenceEscalation) {
-		r.conditionManager.SetCondition(conditions, gcpv1alpha1.ConditionProjectReferenceEscalation, corev1.ConditionFalse, resolvedReason, "")
-	}
-
+	// The error episode is resolved, but an escalation record, if any, is left
+	// untouched: escalations are terminal and are only cleared manually (see
+	// hasEscalatedProjectReferenceError). An episode can only be resolved here
+	// while the claim is not in Error, which in practice means the state was
+	// reset by hand.
 	r.conditionManager.SetCondition(conditions, conditionType, corev1.ConditionFalse, resolvedReason, "")
 	return r.kubeClient.Status().Update(ctx, r.ProjectClaim)
 }

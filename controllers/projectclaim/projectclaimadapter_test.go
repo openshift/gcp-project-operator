@@ -149,6 +149,46 @@ disabledRegions:
 				Expect(res).To(Equal(util.ContinueOperationResult()))
 			})
 		})
+		Context("if the claim's state was manually reset while the escalation record stays active", func() {
+			BeforeEach(func() {
+				projectClaim.Spec.Region = "us-east1"
+				// Manual reset of only Status.State: the escalation record must
+				// keep protecting the claim, including against interim
+				// region-validation failures.
+				projectClaim.Status.State = gcpv1alpha1.ClaimStatusPending
+				projectClaim.Status.Conditions = []gcpv1alpha1.Condition{{
+					Type:   gcpv1alpha1.ConditionProjectReferenceEscalation,
+					Status: corev1.ConditionTrue,
+				}}
+			})
+			It("keeps an interim region error terminal until the record is removed too", func() {
+				// Region becomes unsupported: the claim goes to Error as usual.
+				projectClaim.Spec.Region = "europe-west3"
+				mockConditions.EXPECT().SetCondition(gomock.Any(), gcpv1alpha1.ConditionInvalid, corev1.ConditionTrue, RegionCheckFailed, gomock.Any())
+				mockClient.EXPECT().Status().Return(mockStatusWriter)
+				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+				_, err := adapter.EnsureRegionSupported()
+				Expect(err).NotTo(HaveOccurred(),
+					"an unsupported region must not fail the call itself")
+				Expect(projectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
+					"the region-validation failure must still set Error")
+
+				// Region is supported again: because the escalation record is
+				// still active, recovery stays blocked — resetting only the
+				// state is not enough.
+				projectClaim.Spec.Region = "us-east1"
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceEscalation).Return(true)
+				mockConditions.EXPECT().FindCondition(gomock.Any(), gcpv1alpha1.ConditionProjectReferenceEscalation).Return(&projectClaim.Status.Conditions[0], true)
+				mockConditions.EXPECT().HasCondition(gomock.Any(), gcpv1alpha1.ConditionInvalid).Return(false)
+				res, err := adapter.EnsureRegionSupported()
+				Expect(err).NotTo(HaveOccurred(),
+					"a supported region must not fail the call itself")
+				Expect(projectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
+					"while the escalation record is active, a state-only manual reset keeps region errors terminal; the record must be removed as well to restore recovery")
+				Expect(res).To(Equal(util.ContinueOperationResult()),
+					"the blocked recovery must let reconciliation continue without a status update")
+			})
+		})
 		Context("if the claim is in Error with an active but non-escalated ProjectReference error", func() {
 			BeforeEach(func() {
 				projectClaim.Spec.Region = "us-east1"

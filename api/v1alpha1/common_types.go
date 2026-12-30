@@ -78,7 +78,9 @@ const (
 	// preserves Error while this condition is active instead of resetting it to
 	// Pending/PendingProject during ordinary reconciliation. Region-validation
 	// errors never set it and therefore remain recoverable once the region is
-	// supported again.
+	// supported again. The record is not cleared automatically; recovery is
+	// manual — delete the claim, or reset Status.State and also remove this
+	// condition.
 	ConditionProjectReferenceEscalation ConditionType = "ProjectReferenceEscalation"
 	// ConditionInvalid is set when a project custom resource has an invalid or unsupported configuration
 	ConditionInvalid ConditionType = "Invalid"

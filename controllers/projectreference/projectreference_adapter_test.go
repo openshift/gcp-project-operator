@@ -140,6 +140,30 @@ var _ = Describe("ProjectreferenceAdapter", func() {
 				})
 			})
 
+			Context("When ProjectClaim is in Error with an active escalation record", func() {
+				BeforeEach(func() {
+					projectClaim.Status.State = gcpv1alpha1.ClaimStatusError
+					projectClaim.Status.Conditions = []gcpv1alpha1.Condition{{
+						Type:   gcpv1alpha1.ConditionProjectReferenceEscalation,
+						Status: corev1.ConditionTrue,
+					}}
+				})
+
+				It("does not overwrite the terminal Error state with Ready", func() {
+					conditions := &adapter.ProjectClaim.Status.Conditions
+					mockConditions.EXPECT().HasCondition(conditions, gcpv1alpha1.ConditionProjectReferenceEscalation).Return(true)
+					mockConditions.EXPECT().FindCondition(conditions, gcpv1alpha1.ConditionProjectReferenceEscalation).Return(&adapter.ProjectClaim.Status.Conditions[0], true)
+
+					res, err := EnsureProjectClaimReady(adapter)
+					Expect(err).NotTo(HaveOccurred(),
+						"leaving an escalated claim untouched should not fail")
+					Expect(adapter.ProjectClaim.Status.State).To(Equal(gcpv1alpha1.ClaimStatusError),
+						"an escalated ClaimStatusError is terminal and must not silently flip back to Ready once the ProjectReference is healthy")
+					Expect(res).To(Equal(util.ContinueOperationResult()),
+						"the reconcile must continue to the pending-claim check instead of updating the claim")
+				})
+			})
+
 			Context("When ProjectClaim is not in Ready state", func() {
 				Context("When compute API is ready", func() {
 					BeforeEach(func() {
@@ -1078,7 +1102,6 @@ var _ = Describe("ProjectreferenceAdapter", func() {
 				}
 				mockConditions.EXPECT().HasCondition(conditions, conditionType).Return(true)
 				mockConditions.EXPECT().FindCondition(conditions, conditionType).Return(existingCondition, true)
-				mockConditions.EXPECT().HasCondition(conditions, escalationType).Return(false)
 				mockConditions.EXPECT().SetCondition(conditions, conditionType, corev1.ConditionFalse, "ReconcileErrorResolved", "").Times(1)
 				mockKubeClient.EXPECT().Status().Return(mockStatusWriter)
 				mockStatusWriter.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
@@ -1090,7 +1113,11 @@ var _ = Describe("ProjectreferenceAdapter", func() {
 		})
 
 		Context("when the error is nil and a previous escalation was recorded", func() {
-			It("clears the escalation record together with the episode", func() {
+			It("resolves the episode but leaves the terminal escalation record in place", func() {
+				// Simulate a manual reset that cleared only Status.State: the
+				// claim is no longer in Error, so the episode can resolve once
+				// the reference is Ready, but the escalation record must stay
+				// active until it is removed by hand as well.
 				adapter.ProjectClaim.Status.State = gcpv1alpha1.ClaimStatusReady
 				adapter.ProjectReference.Status.State = gcpv1alpha1.ProjectReferenceStatusReady
 				adapter.ProjectClaim.Status.Conditions = []gcpv1alpha1.Condition{
@@ -1117,8 +1144,8 @@ var _ = Describe("ProjectreferenceAdapter", func() {
 					"a fully successful reconcile must resolve the error episode")
 				escalation, escalationFound := realConditionManager.FindCondition(&adapter.ProjectClaim.Status.Conditions, escalationType)
 				Expect(escalationFound).To(BeTrue(), "the escalation record must still exist")
-				Expect(escalation.Status).To(Equal(corev1.ConditionFalse),
-					"the escalation record must be cleared together with the episode so the claim controller resumes normal state management")
+				Expect(escalation.Status).To(Equal(corev1.ConditionTrue),
+					"the escalation record is terminal and must stay active until it is removed manually together with the state")
 			})
 		})
 
